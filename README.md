@@ -77,6 +77,9 @@ failure.
   fails; it is not told apart from a damaged file.
 - Each local tool run stops after ten minutes. Screen text on a long video is expected to hit
   that limit and be reported as failed; the longest video read in testing was 98 seconds.
+- The downloaded image or video is decoded by macOS's ImageIO and AVFoundation with no sandbox
+  around them. Capture only posts you would be willing to open in an ordinary viewer.
+- A media download is abandoned after ten minutes and at 300 MB.
 - The publication date, comments, and private or login-only posts are not captured.
 - The Swift scripts have no automated tests. The unit tests cover the Python code and replace
   the Swift scripts with stand-ins; the Swift scripts were exercised only by the runs above.

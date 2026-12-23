@@ -70,7 +70,8 @@ class Response:
         return False
 
     def read(self, limit):
-        return self.body[:limit]
+        chunk, self.body = self.body[:limit], self.body[limit:]
+        return chunk
 
 
 class Network:
@@ -168,6 +169,17 @@ class Parsing(unittest.TestCase):
         parsed = fetcher.parse_embed(page(caption=caption))
         self.assertEqual(parsed["caption"], "see here")
         self.assertEqual(parsed["links"], ["https://[bad/x"])
+
+    def test_video_fields_of_the_wrong_type_are_ignored(self):
+        for video in (
+            {"video_url": ["https://x"]},
+            {"video_url": 7, "video_duration": "9"},
+            {"video_url": {"a": 1}, "video_duration": True},
+        ):
+            with self.subTest(video=video):
+                parsed = fetcher.parse_embed(page(video=video))
+                self.assertIsNone(parsed["video_url"])
+                self.assertIsNone(parsed["video_duration_seconds"])
 
     def test_malformed_embedded_json_yields_no_video(self):
         broken = '<script>{"contextJSON":"{not json"}</script>'
@@ -321,6 +333,34 @@ class Capture(unittest.TestCase):
         self.assertIn("differs only in letter case", report["errors"][0]["error"])
         self.assertEqual(network.requests, [])
         self.assertTrue((other / "caption.txt").exists())
+
+    def test_a_symlinked_capture_directory_is_refused_without_a_request(self):
+        target = self.out / "elsewhere"
+        target.mkdir(parents=True)
+        (self.out / "Abc-123_xyz").symlink_to(target, target_is_directory=True)
+        network = Network({EMBED: page()})
+        code, report = self.run_main(network, POST)
+        self.assertEqual(code, 2)
+        self.assertIn("symbolic link", report["errors"][0]["error"])
+        self.assertEqual(network.requests, [])
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_a_download_that_outlasts_the_deadline_fails(self):
+        clock = iter(range(0, 10**6, 400))
+        with (
+            patch.object(fetcher.time, "monotonic", lambda: next(clock)),
+            patch.object(fetcher, "CHUNK", 4),
+        ):
+            code, report = self.run_main(Network({EMBED: page()}), POST)
+        self.assertEqual(code, 2)
+        self.assertIn("download took longer than 600 s", report["errors"][0]["error"])
+
+    def test_a_body_arriving_in_chunks_is_read_whole(self):
+        with patch.object(fetcher, "CHUNK", 7):
+            code, _ = self.run_main(Network({EMBED: page()}), POST)
+        self.assertEqual(code, 0)
+        saved = (self.out / "Abc-123_xyz" / "embed.html").read_text()
+        self.assertEqual(saved, page())
 
     def test_an_unexpected_error_mid_capture_leaves_no_partial_files(self):
         self.run_main(Network({EMBED: page()}), POST)
@@ -691,7 +731,7 @@ class ScreenReading(unittest.TestCase):
             [
                 fetcher.SWIFT,
                 str(fetcher.READER),
-                str(MEDIA_PATH),
+                str(MEDIA_PATH.resolve()),
                 str(fetcher.FRAME_INTERVAL_SECONDS),
             ],
         )
@@ -726,7 +766,7 @@ class Transcription(unittest.TestCase):
             self.assertEqual(fetcher.transcribe(MEDIA_PATH), "hello there")
         convert, recognize = calls
         self.assertEqual(convert[0], fetcher.AFCONVERT)
-        self.assertEqual(convert[-2], str(MEDIA_PATH))
+        self.assertEqual(convert[-2], str(MEDIA_PATH.resolve()))
         self.assertEqual(recognize[:2], [fetcher.SWIFT, str(fetcher.HELPER)])
         self.assertEqual(recognize[2], convert[-1])
         self.assertEqual(recognize[3], fetcher.SPEECH_LOCALE)

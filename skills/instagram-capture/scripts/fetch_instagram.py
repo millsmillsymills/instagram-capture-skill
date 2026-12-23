@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
@@ -57,6 +58,8 @@ USER_AGENT = "instagram-capture-skill"
 HTML_LIMIT = 5 * 1024 * 1024
 MEDIA_LIMIT = 300 * 1024 * 1024
 TIMEOUT = 30
+DOWNLOAD_SECONDS = 600
+CHUNK = 1 << 16
 UNAVAILABLE = "embed returned neither caption nor media"
 HOSTNAME = re.compile(r"[a-z0-9.-]+")
 REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
@@ -161,7 +164,9 @@ def video_details(text):
         return None, None
     if not isinstance(media, dict):
         return None, None
-    return media.get("video_url"), media.get("video_duration")
+    url, duration = media.get("video_url"), media.get("video_duration")
+    timed = isinstance(duration, (int, float)) and not isinstance(duration, bool)
+    return (url if isinstance(url, str) else None), (duration if timed else None)
 
 
 def parse_embed(text):
@@ -206,12 +211,27 @@ def open_url(request):
     return urllib.request.build_opener(NoRedirect).open(request, timeout=TIMEOUT)
 
 
+def read_body(response, size):
+    """Read up to size bytes, giving up when the whole download outlasts DOWNLOAD_SECONDS."""
+    deadline = time.monotonic() + DOWNLOAD_SECONDS
+    chunks, held = [], 0
+    while held < size:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"download took longer than {DOWNLOAD_SECONDS} s")
+        chunk = response.read(min(CHUNK, size - held))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        held += len(chunk)
+    return b"".join(chunks)
+
+
 def read_response(url, limit):
     """Make one GET; return (body, None), or (None, target) when the answer is a redirect."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with open_url(request) as response:
-            body = response.read(limit + 1)
+            body = read_body(response, limit + 1)
             declared = response.headers.get("Content-Length", "")
     except urllib.error.HTTPError as error:
         target = error.headers.get("Location") if error.code in REDIRECT_CODES else None
@@ -285,7 +305,19 @@ def transcribe(video):
     """Return the recognized speech in a saved video; '' when none was recognized."""
     with tempfile.TemporaryDirectory() as scratch:
         audio = Path(scratch) / "audio.wav"
-        run_tool([AFCONVERT, "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(video), str(audio)])
+        run_tool(
+            [
+                AFCONVERT,
+                "-f",
+                "WAVE",
+                "-d",
+                "LEI16@16000",
+                "-c",
+                "1",
+                str(video.resolve()),
+                str(audio),
+            ]
+        )
         return run_tool([SWIFT, str(HELPER), str(audio), SPEECH_LOCALE]).strip()
 
 
@@ -308,7 +340,7 @@ def save_transcript(video, directory):
 
 def read_frames(media):
     """Return [(seconds or None, [lines])] for a saved video's frames or a saved image."""
-    output = run_tool([SWIFT, str(READER), str(media), str(FRAME_INTERVAL_SECONDS)])
+    output = run_tool([SWIFT, str(READER), str(media.resolve()), str(FRAME_INTERVAL_SECONDS)])
     try:
         rows = [json.loads(line) for line in output.splitlines() if line.strip()]
         return [(frame_time(row["t"]), [str(text) for text in row["lines"]]) for row in rows]
@@ -435,7 +467,9 @@ def read_media(parsed, directory, want):
 
 
 def refuse_other_post(directory, canonical):
-    """Raise ValueError when directory holds another post: shortcodes differing only in case."""
+    """Raise ValueError when directory is a link or holds a post whose shortcode differs in case."""
+    if directory.is_symlink():
+        raise ValueError(f"{display(directory)} is a symbolic link; refusing to write through it")
     try:
         held = json.loads((directory / "record.json").read_text()).get("canonical_url")
     except (OSError, ValueError, AttributeError):
