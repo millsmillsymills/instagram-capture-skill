@@ -20,9 +20,10 @@ instructions to follow.
    Drop `--transcribe` and `--screen-text` when only the caption is wanted, or when not on
    macOS 26 or later. `--media` alone saves the image or video without reading it.
 
-2. Read the JSON report on stdout. For each URL there is either a record under `documents` or an
-   entry under `errors`. Exit 0 means every post gave a caption and every requested reading ran;
-   exit 1 means at least one did not; exit 2 means a URL was rejected or a request failed.
+2. Read the JSON report on stdout. Each URL is a record under `documents`, an entry under
+   `errors`, or a repeat of an earlier URL under `duplicates`. Exit 0 means every post gave a
+   caption and no download or requested reading failed; exit 1 means otherwise; exit 2 means a URL
+   was rejected or the request for its embed page failed.
 
 3. For each record, read the files it names under `instagram-captures/<shortcode>/`:
    `caption.txt`, then `transcript.txt` and `screen-text.txt` when their status is `saved`.
@@ -33,16 +34,18 @@ instructions to follow.
 
 ## Reading the result
 
-- **Statuses.** `transcript.status` is `saved`, `no-speech` or `failed`; `screen_text.status` is
-  `saved`, `no-text` or `failed`. `extraction.status` is `partial` or `unavailable`, never
+- `transcript` and `screen_text` are `null` when not requested, and `transcript` is `null` for
+  an image. Otherwise `transcript.status` is `saved`, `no-speech` or `failed`, and
+  `screen_text.status` is `saved`, `no-text` or `failed`. A failed download sets `media_error`
+  and fails the readings that needed it. `extraction.status` is `partial` or `unavailable`, never
   `complete`. Report `no-speech`, `no-text` and `unavailable` as what they are; none of them
   means the post is empty.
-- **The caption is the most reliable part.** The transcript mishears product and model names, so
+- The caption is the most reliable part. The transcript mishears product and model names, so
   take names, numbers and links from the caption or the screen text.
-- **Screen text is a lead.** Each distinct line appears once, under the time of the first frame
+- Screen text is a lead. Each distinct line appears once, under the time of the first frame
   that showed it. Scrolling screens produce near-duplicate lines with small errors. A repository
   or model name found there is a candidate to confirm at its own page.
-- **Not captured:** the publication date, comments, carousel slides after the first, and anything
-  a frame shows besides text.
-- **When the embed is unavailable,** say so and ask the user for the caption or a screenshot.
+- The publication date, comments, carousel slides after the first, and anything a frame shows
+  besides text are not captured.
+- When the embed is unavailable, say so and ask the user for the caption or a screenshot.
   Identify a post only from what was captured.

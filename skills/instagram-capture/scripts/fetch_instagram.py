@@ -10,13 +10,17 @@ writes the text visible in an image or in a video's frames, sampled once a
 second, using the Vision framework through read_screen_text.swift.
 Both run on-device. The embed is an undocumented page: a capture is never
 `complete`, and one with neither caption nor media is `unavailable`, not
-empty. Exit 0 only if every post yielded a caption and every requested reading
-ran; 1 if any did not; 2 for an invalid URL or a failed request.
+empty. Exit 0 only if every post yielded a caption and no media download or
+requested reading failed; 1 otherwise; 2 for an invalid URL or a failed request
+for the embed page. Capturing a post again replaces the files of its earlier
+capture.
 """
 
 import argparse
 import hashlib
+import http.client
 import json
+import math
 import platform
 import re
 import subprocess
@@ -27,12 +31,25 @@ import urllib.request
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 DEFAULT_OUT = Path("instagram-captures")
 HOSTS = {"instagram.com", "www.instagram.com"}
 MEDIA_HOST_SUFFIX = ".cdninstagram.com"
-SHORTCODE = re.compile(r"^/(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,40})(?:/|$)")
+SHORTCODE = re.compile(
+    r"^/(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,40})"
+    r"/?(?:embed(?:/captioned)?/?)?$"
+)
+CAROUSEL = re.compile(r'"isSidecar"\s*:\s*true')
+OUTPUT_NAMES = (
+    "embed.html",
+    "caption.txt",
+    "media.mp4",
+    "media.jpg",
+    "transcript.txt",
+    "screen-text.txt",
+    "record.json",
+)
 CONTEXT = re.compile(r'"contextJSON":"((?:[^"\\]|\\.)*)"')
 # A browser User-Agent without matching Sec-Fetch-* headers is served an empty
 # JavaScript shell instead of the rendered embed, so identify as a plain client.
@@ -41,6 +58,10 @@ HTML_LIMIT = 5 * 1024 * 1024
 MEDIA_LIMIT = 300 * 1024 * 1024
 TIMEOUT = 30
 UNAVAILABLE = "embed returned neither caption nor media"
+HOSTNAME = re.compile(r"[a-z0-9.-]+")
+REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+MAX_REDIRECTS = 3
+NO_MEDIA = "the embed exposed no image or video to read"
 HELPER = Path(__file__).with_name("transcribe_speech.swift")
 AFCONVERT = "/usr/bin/afconvert"
 SWIFT = "/usr/bin/swift"
@@ -94,12 +115,12 @@ class CaptionParser(HTMLParser):
         classes = (attrs.get("class") or "").split()
         if tag == "img" and "EmbeddedMediaImage" in classes and not self.image_url:
             self.image_url = attrs.get("src")
-        if self.state == "before":
-            if tag == "div" and "Caption" in classes:
-                self.state = "in"
-            return
-        if self.state != "in":
-            return
+        if self.state == "before" and tag == "div" and "Caption" in classes:
+            self.state = "in"
+        elif self.state == "in":
+            self.caption_tag(tag, attrs, classes)
+
+    def caption_tag(self, tag, attrs, classes):
         if tag == "div":
             self.state = "done"
         elif tag == "br":
@@ -108,7 +129,7 @@ class CaptionParser(HTMLParser):
             self.in_username = True
         elif tag == "a":
             href = attrs.get("href") or ""
-            if urlsplit(href).scheme in {"http", "https"} and href not in self.links:
+            if href.startswith(("http://", "https://")) and href not in self.links:
                 self.links.append(href)
 
     def handle_endtag(self, tag):
@@ -151,30 +172,70 @@ def parse_embed(text):
     caption = "".join(parser.text).strip() if parser.state != "before" else None
     video_url, duration = video_details(text)
     return {
-        "account": parser.account.strip() if parser.account else None,
+        "account": (parser.account or "").strip() or None,
         "caption": caption or None,
         "links": parser.links,
-        "image_url": parser.image_url,
-        "video_url": video_url,
+        "image_url": parser.image_url or None,
+        "video_url": video_url or None,
         "video_duration_seconds": duration,
-        "is_carousel": '"isSidecar":true' in text,
+        "is_carousel": bool(CAROUSEL.search(text)),
     }
 
 
-def fetch(url, limit, allowed_host):
-    """GET url without cookies; reject redirects off allowed_host and oversize bodies."""
+def check_address(url, allowed_host):
+    """Raise FetchError unless url is plain https on the default port of an allowed host."""
+    try:
+        parts = urlsplit(url)
+        plain = parts.scheme == "https" and parts.port in (None, 443) and parts.username is None
+    except ValueError as error:
+        raise FetchError(f"refused malformed address {url!r}: {error}") from error
+    host = parts.hostname or ""
+    if not plain or not HOSTNAME.fullmatch(host) or not allowed_host(host):
+        raise FetchError(f"refused address outside the expected hosts: {url!r}")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Surface a redirect as an HTTPError, so its target is checked and its body is not read."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_url(request):
+    """Open one request without cookies and without following a redirect."""
+    return urllib.request.build_opener(NoRedirect).open(request, timeout=TIMEOUT)
+
+
+def read_response(url, limit):
+    """Make one GET; return (body, None), or (None, target) when the answer is a redirect."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            final = urlsplit(response.geturl())
-            if final.scheme != "https" or not allowed_host(final.hostname or ""):
-                raise FetchError(f"{url} redirected to unexpected {response.geturl()}")
+        with open_url(request) as response:
             body = response.read(limit + 1)
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+            declared = response.headers.get("Content-Length", "")
+    except urllib.error.HTTPError as error:
+        target = error.headers.get("Location") if error.code in REDIRECT_CODES else None
+        error.close()
+        if not target:
+            raise FetchError(f"GET {url} failed: {error}") from error
+        return None, urljoin(url, target)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
         raise FetchError(f"GET {url} failed: {error}") from error
     if len(body) > limit:
         raise FetchError(f"{url} exceeded the {limit}-byte limit")
-    return body
+    if declared.isdigit() and len(body) < int(declared):
+        raise FetchError(f"GET {url} ended after {len(body)} of {declared} bytes")
+    return body, None
+
+
+def fetch(url, limit, allowed_host):
+    """GET url without cookies; check every hop's address and refuse oversize bodies."""
+    for _ in range(MAX_REDIRECTS + 1):
+        check_address(url, allowed_host)
+        body, url = read_response(url, limit)
+        if body is not None:
+            return body
+    raise FetchError(f"gave up after {MAX_REDIRECTS} redirects, the last to {url}")
 
 
 def is_media_host(host):
@@ -201,8 +262,6 @@ def save_media(parsed, directory):
         url, name = parsed["image_url"], "media.jpg"
     if not url:
         return None
-    if urlsplit(url).scheme != "https" or not is_media_host(urlsplit(url).hostname or ""):
-        raise FetchError(f"media URL is not on an expected host: {urlsplit(url).hostname!r}")
     return save(directory / name, fetch(url, MEDIA_LIMIT, is_media_host))
 
 
@@ -252,16 +311,28 @@ def read_frames(media):
     output = run_tool([SWIFT, str(READER), str(media), str(FRAME_INTERVAL_SECONDS)])
     try:
         rows = [json.loads(line) for line in output.splitlines() if line.strip()]
-        return [(row["t"], [str(text) for text in row["lines"]]) for row in rows]
+        return [(frame_time(row["t"]), [str(text) for text in row["lines"]]) for row in rows]
     except (ValueError, KeyError, TypeError) as error:
         raise ToolError(f"{READER.name} printed unreadable output: {error}") from error
+
+
+def frame_time(value):
+    """Return a frame's time in seconds, or None for a still image."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"frame time {value!r} is not a number")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"frame time {value!r} is out of range")
+    return value
 
 
 def first_appearances(frames):
     """List each distinct line once, under the time of the first frame that showed it."""
     seen, blocks = set(), []
     for seconds, lines in frames:
-        fresh = [line for line in dict.fromkeys(lines) if line not in seen]
+        shown = dict.fromkeys(line.strip() for line in lines)
+        fresh = [line for line in shown if line and line not in seen]
         seen.update(fresh)
         if not fresh:
             continue
@@ -308,7 +379,8 @@ def media_omissions(parsed, readings):
     video = bool(parsed["video_url"])
     if not readings["media"]:
         kind = "video frames and spoken audio" if video else "text inside the image"
-        return [f"{kind}: not retrieved"]
+        failure = readings["media_error"]
+        return [f"{kind}: not retrieved" + (f" ({failure})" if failure else "")]
     on_screen = outcome(readings["screen_text"], SCREEN_OUTCOMES, "saved but not read")
     if not video:
         return [f"text inside the image: {on_screen}"]
@@ -332,20 +404,53 @@ def omissions(parsed, readings):
     return missing
 
 
+def unread(parsed, want, reason):
+    """Mark each requested reading as failed because there was no media to read."""
+    failed = {"status": "failed", "reason": reason}
+    video_or_unknown = bool(parsed["video_url"]) or not parsed["image_url"]
+    return {
+        "transcript": failed if "transcript" in want and video_or_unknown else None,
+        "screen_text": failed if "screen_text" in want else None,
+    }
+
+
 def read_media(parsed, directory, want):
     """Save and read the post's media as far as `want` asks; unrequested parts stay None."""
-    readings = {"media": None, "transcript": None, "screen_text": None}
+    readings = {"media": None, "media_error": None, "transcript": None, "screen_text": None}
     if not want:
         return readings
-    readings["media"] = save_media(parsed, directory)
+    try:
+        readings["media"] = save_media(parsed, directory)
+    except FetchError as error:
+        readings["media_error"] = str(error)
     if not readings["media"]:
-        return readings
+        reason = readings["media_error"] or NO_MEDIA
+        return {**readings, **unread(parsed, want, reason)}
     path = directory / ("media.mp4" if parsed["video_url"] else "media.jpg")
     if "transcript" in want and parsed["video_url"]:
         readings["transcript"] = save_transcript(path, directory)
     if "screen_text" in want:
         readings["screen_text"] = save_screen_text(path, directory)
     return readings
+
+
+def refuse_other_post(directory, canonical):
+    """Raise ValueError when directory holds another post: shortcodes differing only in case."""
+    try:
+        held = json.loads((directory / "record.json").read_text()).get("canonical_url")
+    except (OSError, ValueError, AttributeError):
+        return
+    if held and held != canonical:
+        raise ValueError(
+            f"{display(directory)} already holds {held}, whose shortcode differs only in "
+            "letter case on this filesystem; capture this post with another --out"
+        )
+
+
+def clear(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in OUTPUT_NAMES:
+        (directory / name).unlink(missing_ok=True)
 
 
 def capture(url, out, want=frozenset()):
@@ -360,9 +465,20 @@ def capture(url, out, want=frozenset()):
     canonical = f"https://www.instagram.com/p/{code}/"
     embed_url = f"{canonical}embed/captioned/"
     retrieved = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    body = fetch(embed_url, HTML_LIMIT, HOSTS.__contains__)
     directory = out / code
-    directory.mkdir(parents=True, exist_ok=True)
+    refuse_other_post(directory, canonical)
+    body = fetch(embed_url, HTML_LIMIT, HOSTS.__contains__)
+    clear(directory)
+    try:
+        return write_capture(directory, body, want, (url, canonical, embed_url, retrieved))
+    except BaseException:
+        clear(directory)
+        raise
+
+
+def write_capture(directory, body, want, addresses):
+    """Write one fetched embed's files and its record.json; return the record."""
+    url, canonical, embed_url, retrieved = addresses
     original = save(directory / "embed.html", body)
     parsed = parse_embed(body.decode("utf-8", errors="replace"))
     has_media = bool(parsed["video_url"] or parsed["image_url"])
@@ -399,11 +515,10 @@ def capture(url, out, want=frozenset()):
 
 
 def incomplete(document):
-    """True when a post has no caption or a requested reading did not run."""
+    """True when a post has no caption, its media download failed or a reading failed."""
     readings = (document["transcript"], document["screen_text"])
-    return not document["extraction"]["locator"] or any(
-        reading and reading["status"] == "failed" for reading in readings
-    )
+    missing = not document["extraction"]["locator"] or document["media_error"]
+    return bool(missing) or any(reading and reading["status"] == "failed" for reading in readings)
 
 
 def main(argv=None):
@@ -426,13 +541,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     chosen = {"media": args.media, "transcript": args.transcribe, "screen_text": args.screen_text}
     want = frozenset(name for name, asked in chosen.items() if asked)
-    documents, errors = [], []
+    documents, errors, duplicates, first = [], [], [], {}
     for url in args.urls:
         try:
+            code = shortcode(url)
+            if code in first:
+                duplicates.append({"supplied_locator": url, "same_post_as": first[code]})
+                continue
+            first[code] = url
             documents.append(capture(url, args.out, want))
         except (ValueError, FetchError) as error:
             errors.append({"supplied_locator": url, "error": str(error)})
-    print(json.dumps({"documents": documents, "errors": errors}, indent=2))
+    report = {"documents": documents, "errors": errors, "duplicates": duplicates}
+    print(json.dumps(report, indent=2))
     if errors:
         return 2
     return 1 if any(incomplete(document) for document in documents) else 0

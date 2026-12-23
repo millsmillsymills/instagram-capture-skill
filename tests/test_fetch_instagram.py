@@ -1,12 +1,16 @@
 """Exercise Instagram embed capture offline against synthetic embed pages."""
 
 import contextlib
+import email.message
 import hashlib
+import http.client
+import http.server
 import importlib.util
 import io
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -34,6 +38,7 @@ MEDIA = (
     'alt="Instagram post shared by &#064;fixture.account" '
     'src="https://scontent-a.cdninstagram.com/v/image.jpg?sig=1&amp;x=2" /></a>'
 )
+MEDIA_PATH = Path("captures") / "media.mp4"
 SHELL = "<html><head><title>Instagram</title></head><body><script>login</script></body></html>"
 
 
@@ -46,10 +51,17 @@ def page(caption=CAPTION, media=MEDIA, video=None, sidecar=False):
     return f"<html><body>{media}{caption}<script>{flags}</script></body></html>"
 
 
+def http_error(url, code, headers):
+    message = email.message.Message()
+    for name, value in headers.items():
+        message[name] = value
+    return urllib.error.HTTPError(url, code, "x", message, io.BytesIO(b"x" * 99))
+
+
 class Response:
-    def __init__(self, body, url):
+    def __init__(self, body, declared=None):
         self.body = body if isinstance(body, bytes) else body.encode()
-        self.url = url
+        self.headers = {} if declared is None else {"Content-Length": str(declared)}
 
     def __enter__(self):
         return self
@@ -57,27 +69,30 @@ class Response:
     def __exit__(self, *exc):
         return False
 
-    def geturl(self):
-        return self.url
-
     def read(self, limit):
         return self.body[:limit]
 
 
 class Network:
-    """Serve canned bodies by URL and record every request made."""
+    """Serve canned bodies by URL, answer `redirects` with a 302, and record every request."""
 
-    def __init__(self, bodies, final_urls=None):
+    def __init__(self, bodies, redirects=None, declared=None):
         self.bodies = bodies
-        self.final_urls = final_urls or {}
+        self.redirects = redirects or {}
+        self.declared = declared
         self.requests = []
 
-    def __call__(self, request, timeout):
+    def __call__(self, request):
         self.requests.append(request)
         url = request.full_url
+        if url in self.redirects:
+            raise http_error(url, 302, {"Location": self.redirects[url]})
         if url not in self.bodies:
             raise urllib.error.URLError("no route")
-        return Response(self.bodies[url], self.final_urls.get(url, url))
+        return Response(self.bodies[url], self.declared)
+
+    def asked(self):
+        return [request.full_url for request in self.requests]
 
 
 class Shortcodes(unittest.TestCase):
@@ -88,6 +103,7 @@ class Shortcodes(unittest.TestCase):
             "https://instagram.com/reels/Abc-123_xyz",
             "https://www.instagram.com/some.user/p/Abc-123_xyz/?img_index=3",
             "https://www.instagram.com/tv/Abc-123_xyz/",
+            "https://www.instagram.com/p/Abc-123_xyz/embed/captioned/",
         ):
             with self.subTest(url=url):
                 self.assertEqual(fetcher.shortcode(url), "Abc-123_xyz")
@@ -98,6 +114,9 @@ class Shortcodes(unittest.TestCase):
             "https://instagram.com.example.invalid/p/Abc-123_xyz/",
             "https://www.instagram.com/some.user/",
             "https://www.instagram.com/explore/tags/p/",
+            "https://www.instagram.com/reels/audio/1234567890123456/",
+            "https://www.instagram.com/p/Abc-123_xyz/comments/",
+            "https://www.instagram.com:8443/p/Abc-123_xyz/extra/",
             "",
         ):
             with self.subTest(url=url), self.assertRaises(ValueError):
@@ -130,6 +149,26 @@ class Parsing(unittest.TestCase):
         empty = '<div class="Caption"><a class="CaptionUsername">a</a></div>'
         self.assertIsNone(fetcher.parse_embed(page(caption=empty))["caption"])
 
+    def test_blank_account_image_and_video_addresses_are_none(self):
+        blank = (
+            '<img class="EmbeddedMediaImage" src="" />'
+            '<div class="Caption"><a class="CaptionUsername">  </a>text</div>'
+        )
+        parsed = fetcher.parse_embed(page(caption="", media=blank, video={"video_url": ""}))
+        self.assertIsNone(parsed["account"])
+        self.assertIsNone(parsed["image_url"])
+        self.assertIsNone(parsed["video_url"])
+
+    def test_carousel_flag_tolerates_whitespace(self):
+        self.assertTrue(fetcher.parse_embed('{"isSidecar" : true}')["is_carousel"])
+        self.assertFalse(fetcher.parse_embed('{"isSidecar": false}')["is_carousel"])
+
+    def test_a_malformed_link_in_the_caption_is_kept_as_text_not_raised(self):
+        caption = '<div class="Caption">see <a href="https://[bad/x">here</a></div>'
+        parsed = fetcher.parse_embed(page(caption=caption))
+        self.assertEqual(parsed["caption"], "see here")
+        self.assertEqual(parsed["links"], ["https://[bad/x"])
+
     def test_malformed_embedded_json_yields_no_video(self):
         broken = '<script>{"contextJSON":"{not json"}</script>'
         self.assertEqual(fetcher.video_details(broken), (None, None))
@@ -145,7 +184,7 @@ class Capture(unittest.TestCase):
     def run_main(self, network, *args):
         stdout = io.StringIO()
         with (
-            patch.object(fetcher.urllib.request, "urlopen", network),
+            patch.object(fetcher, "open_url", network),
             contextlib.redirect_stdout(stdout),
         ):
             code = fetcher.main([*args, "--out", str(self.out)])
@@ -225,17 +264,136 @@ class Capture(unittest.TestCase):
     def test_media_on_unexpected_host_is_refused_without_a_request(self):
         video = {"video_url": "https://cdninstagram.com.example.invalid/v.mp4"}
         network = Network({EMBED: page(video=video)})
-        code, report = self.run_main(network, POST, "--media")
-        self.assertEqual(code, 2)
-        self.assertIn("not on an expected host", report["errors"][0]["error"])
+        code, report = self.run_main(network, POST, "--media", "--transcribe", "--screen-text")
+        self.assertEqual(code, 1)
+        record = report["documents"][0]
+        self.assertIn("refused address outside the expected hosts", record["media_error"])
+        self.assertIsNone(record["media"])
+        for reading in (record["transcript"], record["screen_text"]):
+            self.assertEqual(reading, {"status": "failed", "reason": record["media_error"]})
+        self.assertIn("not retrieved (refused", record["extraction"]["omissions"][0])
         self.assertEqual(len(network.requests), 1)
+
+    def hashes_match(self, record):
+        directory = self.out / "Abc-123_xyz"
+        self.assertEqual(json.loads((directory / "record.json").read_text()), record)
+        named = [record["original"], record["extraction"], record["media"]]
+        named += [record["transcript"], record["screen_text"]]
+        for entry in named:
+            if entry and entry.get("locator"):
+                data = Path(entry["locator"]).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), entry["sha256"])
+
+    def test_failed_media_download_replaces_the_capture_with_a_consistent_one(self):
+        video = {"video_url": VIDEO_URL, "video_duration": 3}
+        with patch.object(fetcher, "transcribe", lambda media: "spoken"):
+            self.run_main(
+                Network({EMBED: page(video=video), VIDEO_URL: b"video-bytes"}), POST, "--transcribe"
+            )
+        changed = page(caption=CAPTION.replace("First", "Edited"), video=video)
+        code, report = self.run_main(Network({EMBED: changed}), POST, "--media")
+        self.assertEqual(code, 1)
+        record = report["documents"][0]
+        self.assertIn("failed", record["media_error"])
+        self.hashes_match(record)
+        names = sorted(p.name for p in (self.out / "Abc-123_xyz").iterdir())
+        self.assertEqual(names, ["caption.txt", "embed.html", "record.json"])
+
+    def test_the_same_post_twice_is_captured_once_and_reported(self):
+        network = Network({EMBED: page()})
+        again = "https://www.instagram.com/reel/Abc-123_xyz/?igsh=x"
+        code, report = self.run_main(network, POST, again)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(network.requests), 1)
+        self.assertEqual(len(report["documents"]), 1)
+        self.assertEqual(report["duplicates"], [{"supplied_locator": again, "same_post_as": POST}])
+        self.hashes_match(report["documents"][0])
+
+    def test_a_directory_holding_another_post_is_refused_without_a_request(self):
+        self.run_main(Network({EMBED: page()}), POST)
+        held = self.out / "Abc-123_xyz"
+        other = self.out / "aBC-123_XYZ"
+        if not other.exists():
+            held.rename(other)
+        network = Network({})
+        code, report = self.run_main(network, "https://www.instagram.com/p/aBC-123_XYZ/")
+        self.assertEqual(code, 2)
+        self.assertIn("differs only in letter case", report["errors"][0]["error"])
+        self.assertEqual(network.requests, [])
+        self.assertTrue((other / "caption.txt").exists())
+
+    def test_an_unexpected_error_mid_capture_leaves_no_partial_files(self):
+        self.run_main(Network({EMBED: page()}), POST)
+        with (
+            patch.object(fetcher, "parse_embed", side_effect=RuntimeError("boom")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.run_main(Network({EMBED: page()}), POST)
+        self.assertEqual(list((self.out / "Abc-123_xyz").iterdir()), [])
+
+    def test_transcribe_requested_without_media_fails_the_reading(self):
+        code, report = self.run_main(Network({EMBED: page(media="")}), POST, "--transcribe")
+        self.assertEqual(code, 1)
+        failed = {"status": "failed", "reason": fetcher.NO_MEDIA}
+        self.assertEqual(report["documents"][0]["transcript"], failed)
+
+    def test_media_alone_without_media_in_the_embed_is_not_a_failure(self):
+        code, report = self.run_main(Network({EMBED: page(media="")}), POST, "--media")
+        self.assertEqual(code, 0)
+        self.assertIsNone(report["documents"][0]["media_error"])
 
     def test_redirect_off_instagram_is_an_error(self):
         network = Network({EMBED: page()}, {EMBED: "https://example.invalid/login"})
         code, report = self.run_main(network, POST)
         self.assertEqual(code, 2)
-        self.assertIn("redirected to unexpected", report["errors"][0]["error"])
+        self.assertIn("refused address outside the expected hosts", report["errors"][0]["error"])
+        self.assertEqual(network.asked(), [EMBED])
         self.assertFalse((self.out / "Abc-123_xyz").exists())
+
+    def test_truncated_or_malformed_responses_are_errors_not_tracebacks(self):
+        for error in (
+            http.client.IncompleteRead(b"part"),
+            http.client.BadStatusLine("x"),
+            http.client.InvalidURL("bad port"),
+        ):
+
+            def broken(request, error=error):
+                raise error
+
+            with (
+                self.subTest(error=type(error).__name__),
+                patch.object(fetcher, "open_url", broken),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                code = fetcher.main([POST, "--out", str(self.out)])
+            self.assertEqual(code, 2)
+            self.assertIn("failed", json.loads(stdout.getvalue())["errors"][0]["error"])
+
+    def test_capturing_again_replaces_the_earlier_files(self):
+        video = {"video_url": VIDEO_URL, "video_duration": 3}
+        first = Network({EMBED: page(video=video), VIDEO_URL: b"video-bytes"})
+        with (
+            patch.object(fetcher, "read_frames", lambda media: [(0.0, ["On screen"])]),
+            patch.object(fetcher, "transcribe", lambda media: "spoken"),
+        ):
+            self.run_main(first, POST, "--transcribe", "--screen-text")
+        directory = self.out / "Abc-123_xyz"
+        self.assertEqual(len(list(directory.iterdir())), 6)
+        code, _ = self.run_main(Network({EMBED: SHELL}), POST)
+        self.assertEqual(code, 1)
+        self.assertEqual(sorted(p.name for p in directory.iterdir()), ["embed.html", "record.json"])
+
+    def test_failed_fetch_leaves_the_earlier_capture_in_place(self):
+        self.run_main(Network({EMBED: page()}), POST)
+        code, _ = self.run_main(Network({}), POST)
+        self.assertEqual(code, 2)
+        self.assertTrue((self.out / "Abc-123_xyz" / "caption.txt").exists())
+
+    def test_screen_text_requested_without_media_fails_the_reading(self):
+        code, report = self.run_main(Network({EMBED: page(media="")}), POST, "--screen-text")
+        self.assertEqual(code, 1)
+        screen = report["documents"][0]["screen_text"]
+        self.assertEqual(screen, {"status": "failed", "reason": fetcher.NO_MEDIA})
 
     def test_network_failure_and_oversize_body_are_errors(self):
         code, report = self.run_main(Network({}), POST)
@@ -365,7 +523,7 @@ class Capture(unittest.TestCase):
         )
 
     def test_frames_without_text_are_no_text_not_a_failure_or_empty_file(self):
-        code, record = self.screen_run(lambda media: [(0.0, []), (1.0, [])])
+        code, record = self.screen_run(lambda media: [(0.0, []), (1.0, ["", "  "])])
         self.assertEqual(code, 0)
         self.assertEqual(record["screen_text"], {"status": "no-text"})
         self.assertIn("on-screen text: no text was recognized", record["extraction"]["omissions"])
@@ -398,6 +556,117 @@ class Capture(unittest.TestCase):
         self.assertEqual(len(network.requests), 2)
 
 
+class Addresses(unittest.TestCase):
+    def test_only_plain_https_on_an_allowed_host_passes(self):
+        for target in (
+            "https://evil.example/bounce",
+            "http://www.instagram.com/plain",
+            "ftp://www.instagram.com/x",
+            "https://www.instagram.com:8443/p/x/",
+            "https://www.instagram.com:port/p/x/",
+            "https://www.instagram.com.evil.example/",
+            "https://user@www.instagram.com/",
+            "https://user:secret@www.instagram.com/",
+            "https://[::1]/",
+            "https:///p/x/",
+        ):
+            with self.subTest(target=target), self.assertRaises(fetcher.FetchError):
+                fetcher.check_address(target, fetcher.HOSTS.__contains__)
+        fetcher.check_address("https://www.instagram.com:443/p/x/", fetcher.HOSTS.__contains__)
+
+    def test_media_hosts_are_names_under_the_cdn_suffix_only(self):
+        for target in (
+            "https://[::1%25.cdninstagram.com]/v.mp4",
+            "https://[::ffff:169.254.169.254%25.cdninstagram.com]/v.mp4",
+            "https://cdninstagram.com.evil.example/v.mp4",
+            "https://evilcdninstagram.com/v.mp4",
+            "https://user:secret@x.cdninstagram.com/v.mp4",
+            "https://x.cdninstagram.com:8443/v.mp4",
+        ):
+            with self.subTest(target=target), self.assertRaises(fetcher.FetchError):
+                fetcher.check_address(target, fetcher.is_media_host)
+        fetcher.check_address(VIDEO_URL, fetcher.is_media_host)
+
+
+class Redirects(unittest.TestCase):
+    def fetch(self, network, url=EMBED, limit=1000):
+        with patch.object(fetcher, "open_url", network):
+            return fetcher.fetch(url, limit, fetcher.HOSTS.__contains__)
+
+    def test_a_redirect_within_the_allowed_hosts_is_followed_one_request_per_hop(self):
+        login = "https://www.instagram.com/accounts/login/"
+        network = Network({login: "shell"}, {EMBED: "/accounts/login/"})
+        self.assertEqual(self.fetch(network), b"shell")
+        self.assertEqual(network.asked(), [EMBED, login])
+
+    def test_a_redirect_elsewhere_is_refused_before_any_request_to_it(self):
+        for target in ("https://evil.example/x", "http://www.instagram.com/x", "ftp://h/x"):
+            network = Network({target: "body"}, {EMBED: target})
+            with self.subTest(target=target), self.assertRaises(fetcher.FetchError):
+                self.fetch(network)
+            self.assertEqual(network.asked(), [EMBED])
+
+    def test_a_redirect_chain_is_cut_off(self):
+        hops = [f"https://www.instagram.com/hop/{n}" for n in range(9)]
+        network = Network({}, dict(zip([EMBED, *hops], hops, strict=False)))
+        with self.assertRaises(fetcher.FetchError) as raised:
+            self.fetch(network)
+        self.assertIn("gave up after 3 redirects", str(raised.exception))
+        self.assertEqual(len(network.requests), fetcher.MAX_REDIRECTS + 1)
+
+    def test_a_redirect_without_a_location_and_other_statuses_are_failures(self):
+        def answer(code, headers):
+            def raise_it(request):
+                raise http_error(request.full_url, code, headers)
+
+            return raise_it
+
+        for code, headers in ((302, {}), (404, {}), (500, {"Location": "https://evil.example/"})):
+            with self.subTest(code=code), self.assertRaises(fetcher.FetchError) as raised:
+                self.fetch(answer(code, headers))
+            self.assertIn(f"HTTP Error {code}", str(raised.exception))
+
+    def test_the_first_address_is_checked_before_any_request(self):
+        network = Network({})
+        with self.assertRaises(fetcher.FetchError):
+            self.fetch(network, "http://www.instagram.com/p/x/")
+        self.assertEqual(network.requests, [])
+
+    def test_a_body_shorter_than_declared_is_an_error_and_a_full_one_is_not(self):
+        with self.assertRaises(fetcher.FetchError) as raised:
+            self.fetch(Network({EMBED: b"x" * 400}, declared=900))
+        self.assertIn("ended after 400 of 900 bytes", str(raised.exception))
+        self.assertEqual(self.fetch(Network({EMBED: b"x" * 400}, declared=400)), b"x" * 400)
+
+    def test_the_real_opener_does_not_follow_a_redirect_or_send_cookies(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Cookie")))
+                self.send_response(302)
+                self.send_header("Location", "/second")
+                self.send_header("Set-Cookie", "session=1")
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"12345")
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        request = fetcher.urllib.request.Request(f"http://127.0.0.1:{server.server_port}/first")
+        for _ in range(2):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                fetcher.open_url(request)
+            self.assertEqual(raised.exception.headers["Location"], "/second")
+            raised.exception.close()
+        self.assertEqual(seen, [("/first", None), ("/first", None)])
+
+
 class ScreenReading(unittest.TestCase):
     def run_reader(self, stdout):
         done = subprocess.CompletedProcess([], 0, stdout, "")
@@ -405,8 +674,13 @@ class ScreenReading(unittest.TestCase):
             patch.object(fetcher.sys, "platform", "darwin"),
             patch.object(fetcher.subprocess, "run", return_value=done) as run,
         ):
-            frames = fetcher.read_frames(Path("/tmp/media.mp4"))
+            frames = fetcher.read_frames(MEDIA_PATH)
         return frames, run.call_args.args[0]
+
+    def test_frame_times_that_are_not_finite_numbers_are_unreadable_output(self):
+        for bad in ('"x"', "[1]", "{}", "true", "NaN", "Infinity", "-1"):
+            with self.subTest(t=bad), self.assertRaises(fetcher.ToolError):
+                self.run_reader(f'{{"lines":["a"],"t":{bad}}}\n')
 
     def test_parses_helper_json_lines_and_passes_the_interval(self):
         stdout = '{"lines":["a","b"],"t":0}\n\n{"lines":[],"t":1}\n{"lines":["c"],"t":null}\n'
@@ -417,7 +691,7 @@ class ScreenReading(unittest.TestCase):
             [
                 fetcher.SWIFT,
                 str(fetcher.READER),
-                "/tmp/media.mp4",
+                str(MEDIA_PATH),
                 str(fetcher.FRAME_INTERVAL_SECONDS),
             ],
         )
@@ -449,10 +723,10 @@ class Transcription(unittest.TestCase):
             patch.object(fetcher.sys, "platform", "darwin"),
             patch.object(fetcher.subprocess, "run", run),
         ):
-            self.assertEqual(fetcher.transcribe(Path("/tmp/media.mp4")), "hello there")
+            self.assertEqual(fetcher.transcribe(MEDIA_PATH), "hello there")
         convert, recognize = calls
         self.assertEqual(convert[0], fetcher.AFCONVERT)
-        self.assertEqual(convert[-2], "/tmp/media.mp4")
+        self.assertEqual(convert[-2], str(MEDIA_PATH))
         self.assertEqual(recognize[:2], [fetcher.SWIFT, str(fetcher.HELPER)])
         self.assertEqual(recognize[2], convert[-1])
         self.assertEqual(recognize[3], fetcher.SPEECH_LOCALE)
@@ -468,14 +742,13 @@ class Transcription(unittest.TestCase):
             "did not run:": subprocess.TimeoutExpired("swift", 1),
         }
         for expected, outcome in outcomes.items():
-            effect = {"side_effect": outcome}
             with (
                 self.subTest(expected=expected),
                 patch.object(fetcher.sys, "platform", "darwin"),
-                patch.object(fetcher.subprocess, "run", **effect),
+                patch.object(fetcher.subprocess, "run", side_effect=outcome),
                 self.assertRaises(fetcher.ToolError) as raised,
             ):
-                fetcher.transcribe(Path("/tmp/media.mp4"))
+                fetcher.transcribe(MEDIA_PATH)
             self.assertIn(expected, str(raised.exception))
 
     def test_other_platforms_fail_before_running_anything(self):
@@ -484,7 +757,7 @@ class Transcription(unittest.TestCase):
             patch.object(fetcher.subprocess, "run") as run,
             self.assertRaises(fetcher.ToolError),
         ):
-            fetcher.transcribe(Path("/tmp/media.mp4"))
+            fetcher.transcribe(MEDIA_PATH)
         run.assert_not_called()
 
 
