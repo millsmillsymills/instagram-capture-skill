@@ -97,7 +97,8 @@ republish what you capture without the rights to do so.
 python3 -m unittest discover -s tests
 ```
 
-The tests make no network requests. They have been run only on macOS.
+The tests make no request to Instagram or any other outside host; one starts a server on the
+loopback address. They have been run only on macOS.
 
 ## License
 
